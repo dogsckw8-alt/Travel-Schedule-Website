@@ -12,6 +12,12 @@ import {
 } from './renderer.js';
 import { runParserCheckpoint,toggleSubspotCheck, getSubspotCheckKey } from './parser.js';
 
+const TRIP_CACHE_KEY_PREFIX = 'trip_cache_v1_';
+const REVALIDATE_COOLDOWN_MS = 60 * 1000;
+const DEFAULT_GAS_ENDPOINT = 'https://script.google.com/macros/s/AKfycbyFlwIFCfcbA3yj2NzoL7B0aC1AG3PKZiktkXRYXD1-Z0q_0vFFt1TA2CJFfHjVfjHG/exec';
+function logSwrEvent(stage, payload) {
+console.log(`[SWR][${stage}]`, JSON.stringify(payload));
+}
 
 /* ----------------------------------------------------
    全域應用狀態 (App State)
@@ -20,6 +26,7 @@ export let currentData = null;
 export let selectedDayIndex = 0;
 export let modalHistory = [];
 export let currentModalItem = null;
+const inflightRevalidations = new Map();
 
 export function setSelectedDayIndex(index) {
   selectedDayIndex = index;
@@ -27,6 +34,175 @@ export function setSelectedDayIndex(index) {
 
 export function setCurrentModalItem(item) {
   currentModalItem = item;
+}
+
+function getTripCacheStorageKey(trip, key) {
+  return `${TRIP_CACHE_KEY_PREFIX}${encodeURIComponent(trip)}_${encodeURIComponent(key)}`;
+}
+
+function readTripCache(trip, key) {
+  const storageKey = getTripCacheStorageKey(trip, key);
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !parsed.payload) return null;
+    return { storageKey, record: parsed };
+  } catch (err) {
+    logSwrEvent('cache_read_error', { trip, storageKey, error: err.message });
+    return null;
+  }
+}
+
+function writeTripCache(trip, key, payload, checkedAt = Date.now()) {
+  const storageKey = getTripCacheStorageKey(trip, key);
+  const record = {
+    trip,
+    key,
+    updatedAt: payload.updatedAt || '',
+    checkedAt,
+    payload
+  };
+  localStorage.setItem(storageKey, JSON.stringify(record));
+  return record;
+}
+
+function clearTripCache(trip, key) {
+  const storageKey = getTripCacheStorageKey(trip, key);
+  localStorage.removeItem(storageKey);
+  logSwrEvent('cache_cleared', { trip, storageKey });
+}
+
+function isExplicitAuthOrParamError(message = '', code = '') {
+  const combined = `${code} ${message}`.toLowerCase();
+  return [
+    'invalid key',
+    'unauthorized',
+    'forbidden',
+    'permission denied',
+    'missing trip',
+    'missing key',
+    'invalid trip',
+    'trip not found',
+    'auth',
+    '無效的金鑰',
+    '未授權',
+    '權限不足',
+    '查無行程',
+    '缺少參數'
+  ].some(token => combined.includes(token));
+}
+
+function hasPayloadChanged(prevData, nextData) {
+  if (!prevData) return true;
+  if (prevData.updatedAt && nextData.updatedAt) {
+    return prevData.updatedAt !== nextData.updatedAt;
+  }
+  return JSON.stringify(prevData) !== JSON.stringify(nextData);
+}
+
+function updateSyncIndicator(dotClass, textContent) {
+  const dotEl = document.getElementById('sync-dot');
+  const textEl = document.getElementById('sync-text');
+  if (dotEl) dotEl.className = dotClass;
+  if (textEl) textEl.textContent = textContent;
+}
+
+function applyRenderedData(nextData, onRender) {
+  currentData = nextData;
+  if (typeof renderApp === 'function') {
+    renderApp(currentData);
+  }
+  if (typeof onRender === 'function') {
+    onRender(currentData);
+  }
+}
+
+async function revalidateFromRemote({ trip, key, cachedEntry, isBackground, onRender }) {
+  const dedupeKey = `${trip}::${key}`;
+  if (inflightRevalidations.has(dedupeKey)) {
+    logSwrEvent('revalidate_deduped', { trip, isBackground });
+    return inflightRevalidations.get(dedupeKey);
+  }
+
+  const task = (async () => {
+    const baseUrl = (CONFIG && CONFIG.GAS_API_URL) ? CONFIG.GAS_API_URL : DEFAULT_GAS_ENDPOINT;
+    const separator = baseUrl.includes('?') ? '&' : '?';
+    const requestUrl = `${baseUrl}${separator}trip=${encodeURIComponent(trip)}&key=${encodeURIComponent(key)}`;
+
+    logSwrEvent('fetch_start', { trip, isBackground, hasCache: Boolean(cachedEntry) });
+
+    try {
+      const response = await fetch(requestUrl);
+      if (!response.ok) {
+        throw new Error(`HTTP_${response.status}`);
+      }
+
+      const jsonResult = await response.json();
+      const statusNorm = String(jsonResult?.status || '').toLowerCase();
+
+      if (jsonResult && statusNorm === 'success') {
+        const nextPayload = jsonResult.data || jsonResult;
+        const checkedAt = Date.now();
+        writeTripCache(trip, key, nextPayload, checkedAt);
+
+        const changed = hasPayloadChanged(currentData, nextPayload);
+        if (!currentData || changed) {
+          applyRenderedData(nextPayload, onRender);
+        }
+
+        updateSyncIndicator('w-2.5 h-2.5 rounded-full bg-emerald-400', `已同步 (${trip})`);
+        logSwrEvent('fetch_success', {
+          trip,
+          isBackground,
+          changed,
+          updatedAt: nextPayload.updatedAt || ''
+        });
+        return { status: 'success', data: nextPayload, changed };
+      }
+
+      const errMsg = jsonResult?.message || 'GAS 遠端驗證拒絕存取';
+      const errCode = jsonResult?.code || jsonResult?.errorCode || '';
+      const explicitAuthError = isExplicitAuthOrParamError(errMsg, errCode);
+
+      logSwrEvent('fetch_rejected', { trip, isBackground, errCode, errMsg, explicitAuthError });
+
+      if (explicitAuthError) {
+        clearTripCache(trip, key);
+        currentData = null;
+        loadMockDataMode('授權失效 (已降級 Mock 模式)');
+        return { status: 'error', reason: 'auth_failed' };
+      }
+
+      if (cachedEntry && currentData) {
+        updateSyncIndicator('w-2.5 h-2.5 rounded-full bg-amber-500', `快取模式 / 驗證異常 (${trip})`);
+        return { status: 'stale_kept', data: currentData };
+      }
+
+      loadMockDataMode('授權失效/連線失敗 (已降級 Mock 模式)');
+      return { status: 'error', reason: 'rejected_no_cache' };
+    } catch (error) {
+      logSwrEvent('fetch_error', {
+        trip,
+       isBackground,
+        hasCache: Boolean(cachedEntry),
+        error: error.message
+      });
+
+      if (cachedEntry && currentData) {
+        updateSyncIndicator('w-2.5 h-2.5 rounded-full bg-amber-500', `離線/快取模式 (${trip})`);
+        return { status: 'stale_kept', data: currentData };
+      }
+
+      loadMockDataMode('授權失效/連線失敗 (已降級 Mock 模式)');
+      return { status: 'error', reason: 'network_error' };
+    } finally {
+      inflightRevalidations.delete(dedupeKey);
+    }
+  })();
+
+  inflightRevalidations.set(dedupeKey, task);
+  return task;
 }
 
 /* ----------------------------------------------------
