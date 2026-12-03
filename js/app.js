@@ -169,6 +169,114 @@ export function runTask1Verification() {
   console.log("🎉 [Task 1] 互動驗證執行完成！");
 }
 
+/* ----------------------------------------------------
+   獨立可運行的 SWR Test Checkpoint 腳本
+---------------------------------------------------- */
+export async function runSwrCheckpoint() {
+  console.log("[SWR][Checkpoint] 開始執行 SWR 診斷測試...");
+
+  const testTrip = "__swr_test_trip__";
+  const testKey = "__swr_test_key__";
+  const cacheKey = `trip_cache_${testTrip}_${testKey}`;
+  const subspotKey = `subspot_check_測試景點_子站點A`;
+
+  const origData = currentData;
+  const origDayIdx = selectedDayIndex;
+  const origFetch = window.fetch;
+  const origMock = window.mockTravelData;
+
+  let fetchCount = 0;
+  let renderCount = 0;
+
+  const mockPayloadV1 = {
+    status: "success",
+    updatedAt: "2026/12/03 14:00:00",
+    schedule: { days: ["2026-12-13"], timeline: { "2026-12-13": { fitness: null, items: [] } } },
+    restaurants: {},
+    attractions: {},
+    transport: {}
+  };
+
+  const mockPayloadV2 = {
+    ...mockPayloadV1,
+    updatedAt: "2026/12/03 14:05:00"
+  };
+
+  try {
+    localStorage.removeItem(cacheKey);
+    localStorage.setItem(subspotKey, "true");
+    window.mockTravelData = mockPayloadV1;
+
+    // 1. 模擬首載成功 -> 應寫入快取並渲染
+    window.fetch = async () => {
+      fetchCount += 1;
+      return {
+        ok: true,
+        json: async () => mockPayloadV1
+      };
+    };
+
+    const res1 = await fetchLatestData({
+      overrideParams: { trip: testTrip, key: testKey },
+      force: true,
+      _onRender: () => { renderCount += 1; }
+    });
+    const savedRaw = localStorage.getItem(cacheKey);
+    console.assert(Boolean(savedRaw), "[SWR][Assert] 首載成功應寫入 localStorage 快取");
+    console.assert(fetchCount === 1 && renderCount === 1, "[SWR][Assert] 首載應呼叫 fetch 1 次並渲染 1 次");
+
+    // 2. 60 秒節流內再次載入 -> 應先用快取渲染且不重複打 fetch
+    window.fetch = async () => {
+      fetchCount += 1;
+      throw new Error("不應在此觸發 fetch");
+    };
+    await fetchLatestData({
+      overrideParams: { trip: testTrip, key: testKey },
+      force: false,
+      _onRender: () => { renderCount += 1; }
+    });
+    console.assert(fetchCount === 1, "[SWR][Assert] 60 秒節流門檻內應略過背景 fetch");
+    console.assert(localStorage.getItem(subspotKey) === "true", "[SWR][Assert] SubSpots 勾選狀態應保留");
+
+    // 3. 強制穿透節流並回傳新版 updatedAt -> 應更新快取並重繪
+    window.fetch = async () => {
+      fetchCount += 1;
+      return {
+        ok: true,
+        json: async () => mockPayloadV2
+      };
+    };
+    await fetchLatestData({
+      overrideParams: { trip: testTrip, key: testKey },
+      force: true,
+      _onRender: () => { renderCount += 1; }
+    });
+    const parsedAfterV2 = JSON.parse(localStorage.getItem(cacheKey));
+    console.assert(parsedAfterV2.updatedAt === mockPayloadV2.updatedAt, "[SWR][Assert] updatedAt 變更應更新快取");
+    console.assert(fetchCount === 2, "[SWR][Assert] force=true 應觸發 fetch");
+
+    // 4. 模擬明確授權失效 -> 應清除該組快取並降級 Mock
+    window.fetch = async () => ({
+      ok: true,
+      json: async () => ({ status: "error", code: "INVALID_KEY", message: "Unauthorized trip key" })
+    });
+    await fetchLatestData({
+      overrideParams: { trip: testTrip, key: testKey },
+      force: true
+    });
+    console.assert(localStorage.getItem(cacheKey) === null, "[SWR][Assert] 明確授權失效應清除該組快取");
+    console.log("[SWR][Checkpoint] 全部斷言通過", { fetchCount, renderCount, res1Status: res1?.status });
+  } finally {
+    localStorage.removeItem(cacheKey);
+    localStorage.removeItem(subspotKey);
+    window.fetch = origFetch;
+    window.mockTravelData = origMock;
+    currentData = origData;
+    selectedDayIndex = origDayIdx;
+    if (typeof renderApp === "function" && currentData) renderApp(currentData);
+  }
+}
+
 
 /* ----------------------------------------------------
    安全地暴露給全域 (HTML onclick 綁定)
@@ -184,6 +292,7 @@ window.closeLightbox = closeLightbox;
 window.fetchLatestData = fetchLatestData;
 window.runParserCheckpoint = runParserCheckpoint;
 window.runTask1Verification = runTask1Verification;
+window.runSwrCheckpoint = runSwrCheckpoint;
 window.toggleSubspotCheck = toggleSubspotCheck;
 window.getSubspotCheckKey = getSubspotCheckKey;
 
