@@ -10,13 +10,14 @@ import {
   closeModal, 
   closeModalDirect 
 } from './renderer.js';
-import { runParserCheckpoint,toggleSubspotCheck, getSubspotCheckKey } from './parser.js';
+import { runParserCheckpoint, toggleSubspotCheck, getSubspotCheckKey } from './parser.js';
 
 const TRIP_CACHE_KEY_PREFIX = 'trip_cache_v1_';
 const REVALIDATE_COOLDOWN_MS = 60 * 1000;
 const DEFAULT_GAS_ENDPOINT = 'https://script.google.com/macros/s/AKfycbyFlwIFCfcbA3yj2NzoL7B0aC1AG3PKZiktkXRYXD1-Z0q_0vFFt1TA2CJFfHjVfjHG/exec';
+
 function logSwrEvent(stage, payload) {
-console.log(`[SWR][${stage}]`, JSON.stringify(payload));
+  console.log(`[SWR][${stage}]`, JSON.stringify(payload));
 }
 
 /* ----------------------------------------------------
@@ -184,7 +185,7 @@ async function revalidateFromRemote({ trip, key, cachedEntry, isBackground, onRe
     } catch (error) {
       logSwrEvent('fetch_error', {
         trip,
-       isBackground,
+        isBackground,
         hasCache: Boolean(cachedEntry),
         error: error.message
       });
@@ -206,61 +207,61 @@ async function revalidateFromRemote({ trip, key, cachedEntry, isBackground, onRe
 }
 
 /* ----------------------------------------------------
-   資料初始化與載入邏輯 (Data Initialization - 支援遠端安全驗證與自動降級)
+   資料初始化與載入邏輯 (Data Initialization - SWR 快取優先 + 背景再驗證)
 ---------------------------------------------------- */
-export async function fetchLatestData() {
-  const dotEl = document.getElementById('sync-dot');
-  const textEl = document.getElementById('sync-text');
+export async function fetchLatestData(options = {}) {
+  const { force = false, overrideParams = null, _onRender = null } = options || {};
 
-  // 1. 解析當前網址的 Query Parameters
   const urlParams = new URLSearchParams(window.location.search);
-  const trip = urlParams.get('trip');
-  const key = urlParams.get('key');
+  const trip = overrideParams?.trip ?? urlParams.get('trip');
+  const key = overrideParams?.key ?? urlParams.get('key');
 
-  // 2. 如果網址沒有帶 trip 或 key，直接安全降級至 Mock 模式（方便本機開發測試）
   if (!trip || !key) {
-    console.log("ℹ️ 網址未帶 trip 或 key 參數，自動切換至 Mock 測試模式。");
+    logSwrEvent('missing_params', { hasTrip: Boolean(trip), hasKey: Boolean(key) });
     loadMockDataMode("Mock 測試模式 (未帶授權參數)");
     return;
   }
 
-  // 3. 顯示連線中狀態
-  if (dotEl) dotEl.className = "w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping";
-  if (textEl) textEl.textContent = "遠端驗證中...";
+  const cachedEntry = readTripCache(trip, key);
+  const now = Date.now();
 
-  try {
-    // ⚠️ 請將此處替換為你實際部署的 GAS 網關網址 (/exec)
-    const GAS_WEB_APP_URL = `https://script.google.com/macros/s/AKfycbyFlwIFCfcbA3yj2NzoL7B0aC1AG3PKZiktkXRYXD1-Z0q_0vFFt1TA2CJFfHjVfjHG/exec?trip=${trip}&key=${key}`;
-    
-    const response = await fetch(GAS_WEB_APP_URL);
-    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-    
-    const jsonResult = await response.json();
-    
-    // 4. 檢查 GAS 是否驗證成功並回傳資料
-    if (jsonResult && (jsonResult.status === 'SUCCESS' || jsonResult.status === 'success')) {
-      // 支援包裝在 jsonResult.data 或直接回傳的結構
-      currentData = jsonResult.data || jsonResult;
-      
-      if (typeof renderApp === 'function') {
-        renderApp(currentData);
-      }
-      
-      if (dotEl) dotEl.className = "w-2.5 h-2.5 rounded-full bg-emerald-400";
-      if (textEl) textEl.textContent = `已同步 (${trip})`;
-      console.log(`🌐 成功透過遠端安全驗證載入行程 [${trip}]:`, currentData);
-      return;
-    } else {
-      // 驗證失敗（例如 key 錯誤或 trip 不對）
-      throw new Error(jsonResult.message || "GAS 遠端驗證拒絕存取");
+  if (cachedEntry) {
+    applyRenderedData(cachedEntry.record.payload, _onRender);
+    const elapsedMs = now - (cachedEntry.record.checkedAt || 0);
+    const withinCooldown = !force && elapsedMs < REVALIDATE_COOLDOWN_MS;
+
+    logSwrEvent('cache_hit', {
+      trip,
+      updatedAt: cachedEntry.record.updatedAt || '',
+      elapsedMs,
+      withinCooldown,
+      force
+    });
+
+    if (withinCooldown) {
+      updateSyncIndicator('w-2.5 h-2.5 rounded-full bg-emerald-400', `已同步 / 快取 (${trip})`);
+      return { status: 'cached', data: currentData };
     }
 
-  } catch (error) {
-    console.warn("⚠️ 遠端 GAS 驗證失敗或連線異常，自動降級至 Mock 模式：", error.message);
-    
-    // 5. 發生錯誤時的降級防呆：轉成 Mock data 並在畫面上給予提示
-    loadMockDataMode("授權失效/連線失敗 (已降級 Mock 模式)");
+    updateSyncIndicator('w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping', `背景更新中 (${trip})...`);
+    return revalidateFromRemote({
+      trip,
+      key,
+      cachedEntry,
+      isBackground: true,
+      onRender: _onRender
+    });
   }
+
+  logSwrEvent('cache_miss', { trip });
+  updateSyncIndicator('w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping', "遠端驗證中...");
+  return revalidateFromRemote({
+    trip,
+    key,
+    cachedEntry: null,
+    isBackground: false,
+    onRender: _onRender
+  });
 }
 
 // 註冊 Service Worker 以支援 PWA 離線瀏覽
@@ -306,6 +307,7 @@ export function selectDay(index) {
     renderApp(currentData);
   }
 }
+
 /* ----------------------------------------------------
    Task 1 互動驗證腳本
 ---------------------------------------------------- */
@@ -353,8 +355,8 @@ export async function runSwrCheckpoint() {
 
   const testTrip = "__swr_test_trip__";
   const testKey = "__swr_test_key__";
-  const cacheKey = `trip_cache_${testTrip}_${testKey}`;
-  const subspotKey = `subspot_check_測試景點_子站點A`;
+  const cacheKey = getTripCacheStorageKey(testTrip, testKey);
+  const subspotKey = getSubspotCheckKey("測試景點", "子站點A");
 
   const origData = currentData;
   const origDayIdx = selectedDayIndex;
@@ -453,7 +455,6 @@ export async function runSwrCheckpoint() {
   }
 }
 
-
 /* ----------------------------------------------------
    安全地暴露給全域 (HTML onclick 綁定)
 ---------------------------------------------------- */
@@ -474,7 +475,9 @@ window.getSubspotCheckKey = getSubspotCheckKey;
 
 // 頁面載入時執行
 if (document.readyState === 'loading') {
-  window.addEventListener('DOMContentLoaded', fetchLatestData);
+  window.addEventListener('DOMContentLoaded', () => {
+    fetchLatestData();
+  });
 } else {
   fetchLatestData();
 }
